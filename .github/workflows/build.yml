@@ -4,7 +4,7 @@ on:
 permissions:
   contents: write
 env:
-  APP_NAME: "red core gamespace"
+  APP_NAME: "REDCORE GameSpace"
   APP_ID: "com.mf.gredcoregamespace"
   ORIENTATION: "sensorLandscape"
   ASPECT: "full"
