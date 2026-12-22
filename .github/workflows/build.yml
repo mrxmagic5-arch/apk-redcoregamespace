@@ -1,0 +1,361 @@
+name: HTML to APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  APP_NAME: "red core gamespace"
+  APP_ID: "com.mf.gredcoregamespace"
+  ORIENTATION: "sensorLandscape"
+  ASPECT: "full"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Join game parts
+        run: |
+          git fetch --depth 1 origin game
+          mkdir parts && git archive FETCH_HEAD | tar -x -C parts
+          cat parts/p* > game.html
+          if [ -f parts/icon.png ]; then cp parts/icon.png icon.png; fi
+          if [ -f parts/splash.jpg ]; then cp parts/splash.jpg splash.jpg; fi
+          rm -rf parts
+      - name: Generate data.zip and Android project
+        run: |
+          cat > gen.py <<'EOF'
+          import os, re, zipfile, urllib.request
+          from xml.sax.saxutils import quoteattr
+          E = os.environ
+          aid, n = E['APP_ID'], E['GITHUB_RUN_NUMBER']
+          url = f"https://github.com/{E['GITHUB_REPOSITORY']}/releases/download/v{n}/data.zip"
+          html = open('game.html', encoding='utf-8', errors='surrogateescape').read()
+          libs = {}
+          def grab(m):
+              u = m.group(2)
+              if u not in libs:
+                  name = f"lib{len(libs)}" + ('.css' if '.css' in u else '.js')
+                  req = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'})
+                  libs[u] = (name, urllib.request.urlopen(req).read())
+              return m.group(1) + libs[u][0] + m.group(3)
+          # حمّل مكتبات الـ CDN جوه الداتا عشان تشتغل أوفلاين
+          html = re.sub(r'''(<script\b[^>]*?\ssrc=["'])(https?://[^"']+)(["'])''', grab, html)
+          html = re.sub(r'''(<link\b[^>]*?\shref=["'])(https?://[^"']+\.css[^"']*)(["'])''', grab, html)
+          with zipfile.ZipFile('data.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              z.writestr('index.html', html.encode('utf-8', 'surrogateescape'))
+              for name, body in libs.values():
+                  z.writestr(name, body)
+
+          def put(path, text):
+              os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+              open(path, 'w', encoding='utf-8').write(text)
+
+          put('app/settings.gradle', '''
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          ''')
+          put('app/gradle.properties', 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\n')
+          put('app/app/build.gradle', f'''
+          plugins {{ id 'com.android.application' version '8.5.2' }}
+          android {{
+            namespace '{aid}'
+            compileSdk 34
+            defaultConfig {{ applicationId '{aid}'; minSdk 24; targetSdk 34; versionCode {n}; versionName '{n}' }}
+          }}
+          dependencies {{ implementation 'androidx.webkit:webkit:1.11.0' }}
+          ''')
+          icon = ''
+          if os.path.exists('icon.png'):
+              os.makedirs('app/app/src/main/res/drawable-nodpi', exist_ok=True)
+              os.replace('icon.png', 'app/app/src/main/res/drawable-nodpi/icon.png')
+              icon = 'android:icon="@drawable/icon"'
+          if os.path.exists('splash.jpg'):
+              os.makedirs('app/app/src/main/res/drawable-nodpi', exist_ok=True)
+              os.replace('splash.jpg', 'app/app/src/main/res/drawable-nodpi/splash.jpg')
+          put('app/app/src/main/AndroidManifest.xml', f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+            <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
+            <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
+            <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+            <application {icon} android:label={quoteattr(E['APP_NAME'])} android:hardwareAccelerated="true" android:largeHeap="true">
+              <activity android:name=".MainActivity" android:exported="true"
+                android:screenOrientation="{E['ORIENTATION']}"
+                android:configChanges="orientation|screenSize|keyboardHidden"
+                android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>''')
+
+          java = r'''
+          package __ID__;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.webkit.*;
+          import android.widget.*;
+          import android.content.res.ColorStateList;
+          import androidx.webkit.WebViewAssetLoader;
+          import java.io.*;
+          import java.net.*;
+          import java.util.zip.*;
+
+          public class MainActivity extends Activity {
+            TextView status;
+            ProgressBar bar;
+            File dir;
+            ValueCallback<android.net.Uri[]> chooser;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              if (android.os.Build.VERSION.SDK_INT >= 28) {
+                android.view.WindowManager.LayoutParams full = getWindow().getAttributes();
+                full.layoutInDisplayCutoutMode = 1;
+                getWindow().setAttributes(full);
+              }
+              getWindow().getDecorView().setSystemUiVisibility(5894);
+              android.content.SharedPreferences first = getSharedPreferences("perm", 0);
+              if (!first.getBoolean("asked", false)) {
+                first.edit().putBoolean("asked", true).apply();
+                String a = "android.permission.";
+                requestPermissions(android.os.Build.VERSION.SDK_INT >= 33
+                  ? new String[]{a + "POST_NOTIFICATIONS", a + "READ_MEDIA_IMAGES", a + "READ_MEDIA_VIDEO", a + "READ_MEDIA_AUDIO"}
+                  : new String[]{a + "READ_EXTERNAL_STORAGE", a + "WRITE_EXTERNAL_STORAGE"}, 2);
+              }
+              dir = new File(getFilesDir(), "v__N__");
+              if (new File(dir, "index.html").exists()) play(); else download();
+            }
+
+            void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+            void download() {
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(60, 40, 60, 60);
+              box.setBackgroundColor(0xFF101014);
+              TextView title = new TextView(this);
+              title.setText(getApplicationInfo().loadLabel(getPackageManager()));
+              title.setTextSize(34);
+              title.setTextColor(0xFFE0A800);
+              title.setGravity(Gravity.CENTER);
+              box.addView(title, new LinearLayout.LayoutParams(-1, 0, 1));
+              if (getApplicationInfo().icon != 0) {
+                ImageView im = new ImageView(this);
+                im.setImageResource(getApplicationInfo().icon);
+                box.addView(im, new LinearLayout.LayoutParams(-1, 0, 3));
+              }
+              status = new TextView(this);
+              status.setGravity(Gravity.CENTER);
+              status.setTextSize(16);
+              status.setTextColor(0xFFFFFFFF);
+              status.setText("جاري الاتصال...");
+              box.addView(status);
+              bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+              bar.setProgressTintList(ColorStateList.valueOf(0xFFE0A800));
+              box.addView(bar, new LinearLayout.LayoutParams(-1, 50));
+              int sp = getResources().getIdentifier("splash", "drawable", getPackageName());
+              if (sp != 0) {
+                for (int i = box.getChildCount() - 1; i >= 0; i--) {
+                  android.view.View child = box.getChildAt(i);
+                  if (child != status && child != bar) box.removeView(child);
+                }
+                box.setBackgroundColor(0);
+                box.setGravity(Gravity.BOTTOM);
+                status.setShadowLayer(8, 0, 0, 0xFF000000);
+                ImageView bg = new ImageView(this);
+                bg.setImageResource(sp);
+                bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                FrameLayout root = new FrameLayout(this);
+                root.addView(bg, new FrameLayout.LayoutParams(-1, -1));
+                root.addView(box, new FrameLayout.LayoutParams(-1, -1));
+                setContentView(root);
+              } else setContentView(box);
+              getWindow().getDecorView().setSystemUiVisibility(5894);
+              new Thread(() -> {
+                try {
+                  android.app.DownloadManager dm = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                  android.content.SharedPreferences dl = getSharedPreferences("dl", 0);
+                  File zip = new File(getExternalFilesDir(null), "data__N__.zip");
+                  long id = dl.getLong("id__N__", -1);
+                  if (id < 0) {
+                    zip.delete();
+                    android.app.DownloadManager.Request q = new android.app.DownloadManager.Request(android.net.Uri.parse("__URL__"));
+                    q.setTitle(getApplicationInfo().loadLabel(getPackageManager()));
+                    q.setNotificationVisibility(1);
+                    q.setDestinationInExternalFilesDir(this, null, "data__N__.zip");
+                    id = dm.enqueue(q);
+                    dl.edit().putLong("id__N__", id).apply();
+                  }
+                  while (true) {
+                    android.database.Cursor c = dm.query(new android.app.DownloadManager.Query().setFilterById(id));
+                    int state = 16;
+                    long done = 0, total = 0;
+                    if (c.moveToFirst()) {
+                      state = c.getInt(c.getColumnIndexOrThrow("status"));
+                      done = c.getLong(c.getColumnIndexOrThrow("bytes_so_far"));
+                      total = c.getLong(c.getColumnIndexOrThrow("total_size"));
+                    }
+                    c.close();
+                    if (state == 8) break;
+                    if (state == 16) { dm.remove(id); dl.edit().remove("id__N__").apply(); throw new IOException("download failed"); }
+                    final int pc = total > 0 ? (int) (done * 100 / total) : 0;
+                    runOnUiThread(() -> bar.setProgress(pc));
+                    say("تحميل بيانات اللعبة " + pc + "%  (بيكمل في الخلفية)");
+                    Thread.sleep(500);
+                  }
+                  say("جاري التجهيز...");
+                  File tmp = new File(getFilesDir(), "tmp");
+                  tmp.mkdirs();
+                  try (ZipInputStream z = new ZipInputStream(new FileInputStream(zip))) {
+                    byte[] buf = new byte[65536];
+                    for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                      File f = new File(tmp, new File(e.getName()).getName());
+                      try (OutputStream out = new FileOutputStream(f)) {
+                        for (int r; (r = z.read(buf)) > 0; ) out.write(buf, 0, r);
+                      }
+                    }
+                  }
+                  zip.delete();
+                  dl.edit().remove("id__N__").apply();
+                  if (!tmp.renameTo(dir)) throw new IOException("rename failed");
+                  runOnUiThread(this::play);
+                } catch (Exception e) {
+                  say("فشل التحميل، اتأكد من النت واضغط للمحاولة تاني\n" + e.getMessage());
+                  runOnUiThread(() -> status.setOnClickListener(v -> download()));
+                }
+              }).start();
+            }
+
+            @Override protected void onActivityResult(int req, int res, android.content.Intent data) {
+              super.onActivityResult(req, res, data);
+              if (req != 1 || chooser == null) return;
+              android.net.Uri[] out = null;
+              if (res == RESULT_OK && data != null) {
+                android.content.ClipData clip = data.getClipData();
+                if (clip != null) {
+                  out = new android.net.Uri[clip.getItemCount()];
+                  for (int k = 0; k < out.length; k++) out[k] = clip.getItemAt(k).getUri();
+                } else out = WebChromeClient.FileChooserParams.parseResult(res, data);
+              }
+              chooser.onReceiveValue(out);
+              chooser = null;
+            }
+
+            @Override public void onWindowFocusChanged(boolean f) {
+              super.onWindowFocusChanged(f);
+              if (f) getWindow().getDecorView().setSystemUiVisibility(5894);
+            }
+
+            void play() {
+              WebView web = new WebView(this);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setUseWideViewPort(true);
+              s.setLoadWithOverviewMode(true);
+              s.setTextZoom(100);
+              s.setMinimumFontSize(1);
+              s.setMinimumLogicalFontSize(1);
+              s.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.NORMAL);
+              if (android.os.Build.VERSION.SDK_INT >= 28) {
+                android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.layoutInDisplayCutoutMode = 1;
+                getWindow().setAttributes(lp);
+              }
+              s.setMediaPlaybackRequiresUserGesture(false);
+              WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                .addPathHandler("/data/", new WebViewAssetLoader.InternalStoragePathHandler(this, dir)).build();
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  return loader.shouldInterceptRequest(r.getUrl());
+                }
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  android.net.Uri u = r.getUrl();
+                  if ("appassets.androidplatform.net".equals(u.getHost())) return false;
+                  try { startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, u)); } catch (Exception e) {}
+                  return true;
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<android.net.Uri[]> cb, FileChooserParams params) {
+                  if (chooser != null) chooser.onReceiveValue(null);
+                  chooser = cb;
+                  android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT);
+                  i.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+                  String types = java.util.Arrays.toString(params.getAcceptTypes());
+                  i.setType(types.contains("image") ? "image/*" : "*/*");
+                  i.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                  try { startActivityForResult(i, 1); }
+                  catch (Exception e) { chooser = null; return false; }
+                  return true;
+                }
+              });
+              final FrameLayout root = new FrameLayout(this);
+              root.setBackgroundColor(0xFF000000);
+              root.addView(web, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+              final android.content.SharedPreferences p = getSharedPreferences("ui", 0);
+              final Runnable fit = () -> {
+                int W = root.getWidth(), H = root.getHeight();
+                if (W == 0 || H == 0) return;
+                int w = W, h = H;
+                if (!p.getBoolean("full", __DEF__)) {
+                  double q = __RATIO__, r = W > H ? q : 1 / q;
+                  if ((double) W / H > r) w = (int) (H * r); else h = (int) (W / r);
+                }
+                FrameLayout.LayoutParams l = (FrameLayout.LayoutParams) web.getLayoutParams();
+                if (l.width != w || l.height != h) { l.width = w; l.height = h; web.setLayoutParams(l); }
+              };
+              root.addOnLayoutChangeListener((v, l1, t1, r1, b1, l2, t2, r2, b2) -> root.post(fit));
+              TextView btn = new TextView(this);
+              btn.setText("⛶");
+              btn.setTextSize(22);
+              btn.setTextColor(0xFFFFFFFF);
+              btn.setBackgroundColor(0x55000000);
+              btn.setPadding(28, 10, 28, 10);
+              btn.setOnClickListener(v -> {
+                p.edit().putBoolean("full", !p.getBoolean("full", __DEF__)).apply();
+                fit.run();
+              });
+              root.addView(btn, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.RIGHT));
+              setContentView(root);
+              getWindow().getDecorView().setSystemUiVisibility(5894);
+              web.addJavascriptInterface(new Object() {
+                @JavascriptInterface public void show(String text) {
+                  android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                  android.app.Notification.Builder nb;
+                  if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    nm.createNotificationChannel(new android.app.NotificationChannel("mf", "M.F", 3));
+                    nb = new android.app.Notification.Builder(MainActivity.this, "mf");
+                  } else nb = new android.app.Notification.Builder(MainActivity.this);
+                  nm.notify(1, nb.setSmallIcon(android.R.drawable.stat_sys_download_done).setContentText(text)
+                    .setContentTitle(getApplicationInfo().loadLabel(getPackageManager())).build());
+                }
+              }, "Android");
+              web.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.view.WindowInsets out = insets.consumeSystemWindowInsets();
+                return android.os.Build.VERSION.SDK_INT >= 28 ? out.consumeDisplayCutout() : out;
+              });
+              web.loadUrl("https://appassets.androidplatform.net/data/index.html");
+            }
+          }
+          '''
+          a = E.get('ASPECT', '16:9')
+          x, z2 = (16, 9) if a == 'full' else map(int, a.split(':'))
+          java = java.replace('__RATIO__', f'{x}.0 / {z2}').replace('__DEF__', 'true' if a == 'full' else 'false')
+          java = java.replace('__ID__', aid).replace('__N__', n).replace('__URL__', url)
+          put(f"app/app/src/main/java/{aid.replace('.', '/')}/MainActivity.java", java)
+          EOF
+          python3 gen.py
+      - name: Build APK
+        run: cd app && gradle assembleDebug && cp app/build/outputs/apk/debug/app-debug.apk ../app.apk
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "v$GITHUB_RUN_NUMBER" app.apk data.zip --title "Build $GITHUB_RUN_NUMBER" --notes "APK + data" --latest
